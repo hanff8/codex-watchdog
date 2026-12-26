@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -439,21 +438,6 @@ func loadThreadTitles() map[string]string {
 		}
 	}
 	return titles
-}
-
-// writerBusy 线程是否正被某个 codex 进程持有写锁。
-func writerBusy(threadID string) bool {
-	p := filepath.Join(lockDir, threadID+".lock")
-	f, err := os.OpenFile(p, os.O_RDWR, 0)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return true
-	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return false
 }
 
 // buildSnapshot 给界面用的快照：最近 limit 条线程 + 状态。
