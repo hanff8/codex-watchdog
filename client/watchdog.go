@@ -192,6 +192,19 @@ type watchdogState struct {
 	Threads     map[string]*threadState `json:"threads"`
 }
 
+// threadStateForDay 跨天时只清零当日尝试次数；冷却用的 last_attempt 和已排定的 retry_at 要保留，
+// 否则 23:59 刚试过的线程 00:00 会立刻再试，排到 00:01 的重试也可能丢失。
+func threadStateForDay(entry *threadState, day string) *threadState {
+	if entry == nil {
+		return &threadState{Date: day}
+	}
+	if entry.Date != day {
+		entry.Date = day
+		entry.Attempts = 0
+	}
+	return entry
+}
+
 func loadState() *watchdogState {
 	st := &watchdogState{Threads: map[string]*threadState{}}
 	b, err := os.ReadFile(stateFile)
@@ -806,11 +819,23 @@ func loadThreadOutput(threadID string, limit int) (threadOutput, error) {
 
 // ---------- 报错提示解析 ----------
 
+const (
+	// retryBuffer 让额度重置后的重试晚一分钟执行，避开重置瞬间仍被判定超限。
+	retryBuffer = time.Minute
+	// retryJustPassed 重置时间刚过这么久时，下一分钟再试，而不是跳到明天。
+	retryJustPassed = 5 * time.Minute
+)
+
 var retryRe = regexp.MustCompile(`(?i)try again at\s+(([A-Za-z]{3})[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\s+)?(\d{1,2}):(\d{2})\s*(AM|PM)`)
 
-// parseRetryTime 从报错文案里解析重试时间，比如：
-// "try again at Dec 27th, 2026 1:20 AM" / "try again at 6:42 PM"（今天，过了就明天）。
+// parseRetryTime 从报错文案里解析下一次执行时间，比如：
+// "try again at Dec 27th, 2026 1:20 AM" → 1:21 AM；
+// "try again at 6:42 PM" → 以 ref（通常是报错时间）为基准算当天/次日，再加一分钟。
 func parseRetryTime(msg string) (time.Time, bool) {
+	return parseRetryTimeAt(msg, time.Now())
+}
+
+func parseRetryTimeAt(msg string, ref time.Time) (time.Time, bool) {
 	m := retryRe.FindStringSubmatch(msg)
 	if m == nil {
 		return time.Time{}, false
@@ -824,7 +849,6 @@ func parseRetryTime(msg string) (time.Time, bool) {
 	if strings.EqualFold(m[7], "PM") {
 		hour += 12
 	}
-	now := time.Now()
 	if m[1] != "" {
 		monStr := strings.ToUpper(m[2][:1]) + strings.ToLower(m[2][1:])
 		mon, err := time.Parse("Jan", monStr)
@@ -833,11 +857,16 @@ func parseRetryTime(msg string) (time.Time, bool) {
 		}
 		day, _ := strconv.Atoi(m[3])
 		year, _ := strconv.Atoi(m[4])
-		return time.Date(year, mon.Month(), day, hour, min, 0, 0, time.Local), true
+		return time.Date(year, mon.Month(), day, hour, min, 0, 0, time.Local).Add(retryBuffer), true
 	}
-	t := time.Date(now.Year(), now.Month(), now.Day(), hour, min, 0, 0, time.Local)
-	if !t.After(now) {
-		t = t.AddDate(0, 0, 1)
+	t := time.Date(ref.Year(), ref.Month(), ref.Day(), hour, min, 0, 0, time.Local).Add(retryBuffer)
+	if !t.After(ref) {
+		if ref.Sub(t) <= retryJustPassed {
+			// 重置时间刚过（比如 00:01 重试仍失败，提示 12:00 AM）：下一分钟再试，不要跳到明天。
+			t = ref.Truncate(time.Minute).Add(time.Minute)
+		} else {
+			t = t.AddDate(0, 0, 1)
+		}
 	}
 	return t, true
 }
@@ -972,10 +1001,7 @@ func (e *engine) runOnce(only string, force bool) {
 			}
 			continue
 		}
-		entry := st.Threads[th.ID]
-		if entry == nil || entry.Date != day {
-			entry = &threadState{Date: day}
-		}
+		entry := threadStateForDay(st.Threads[th.ID], day)
 
 		if th.Status == "ok" {
 			if entry.RetryAt != "" {
@@ -999,7 +1025,11 @@ func (e *engine) runOnce(only string, force bool) {
 
 		// 报错文案里带重试时间（如用量上限）→ 记下来，到点再试，中间不白费
 		if th.Status == "failed" {
-			if when, ok := parseRetryTime(th.ErrorMsg); ok && when.After(time.Now().Add(30*time.Second)) {
+			ref := time.Now()
+			if th.Mtime > 0 {
+				ref = time.Unix(int64(th.Mtime), 0)
+			}
+			if when, ok := parseRetryTimeAt(th.ErrorMsg, ref); ok && when.After(time.Now()) {
 				iso := when.Format("2006-01-02T15:04")
 				if entry.RetryAt != iso {
 					entry.RetryAt = iso

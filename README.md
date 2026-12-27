@@ -21,7 +21,7 @@
 
 - 续跑执行 `codex exec resume <thread-id> "继续" --all --skip-git-repo-check`，工作目录用线程自己的 cwd。
 - 报错文案里带重试时间（如用量上限的 `try again at Dec 27th, 2026 1:20 AM`，或同日的 `try again at 6:42 PM`），
-  引擎会解析出那个时间并记在 `retry_at`，到点自动再试一轮；提示时间没到之前不白费额度。
+  引擎会解析出那个时间并**往后推一分钟**记在 `retry_at`（例如提示 `6:20 AM` 就在 `6:21` 再试，避开额度重置瞬间），到点自动再试一轮；提示时间没到之前不白费额度。
 - 线程被 Codex 客户端持有 writer lock（`~/.codex/thread-writer-locks/<id>.lock`）时跳过，
   等客户端放锁后的下一轮再续。
 

@@ -124,17 +124,78 @@ func TestParseRetryTime(t *testing.T) {
 	if !ok {
 		t.Fatal("没解析出 Dec 27th 的重试时间")
 	}
-	want := time.Date(2026, 12, 27, 1, 20, 0, 0, time.Local)
+	// 额度重置时间点后延一分钟执行
+	want := time.Date(2026, 12, 27, 1, 21, 0, 0, time.Local)
 	if !when.Equal(want) {
 		t.Errorf("parseRetryTime = %v, want %v", when, want)
 	}
-	// 只有时间、没有日期：今天，过了就明天
-	when, ok = parseRetryTime("try again at 6:42 PM.")
+
+	// 只有时间、没有日期：以报错时间为基准，重置时间后延一分钟
+	ref := time.Date(2026, 12, 27, 18, 0, 0, 0, time.Local)
+	when, ok = parseRetryTimeAt("try again at 6:42 PM.", ref)
 	if !ok {
 		t.Fatal("没解析出 6:42 PM")
 	}
-	if when.Hour() != 18 || when.Minute() != 42 || !when.After(time.Now()) || when.Sub(time.Now()) > 25*time.Hour {
-		t.Errorf("parseRetryTime(6:42 PM) = %v", when)
+	if want := time.Date(2026, 12, 27, 18, 43, 0, 0, time.Local); !when.Equal(want) {
+		t.Errorf("parseRetryTimeAt(6:42 PM) = %v, want %v", when, want)
+	}
+
+	// 重置时间刚过（报错在 06:20:06，提示 6:20 AM）：当天 06:21 再试
+	ref = time.Date(2026, 12, 27, 6, 20, 6, 0, time.Local)
+	when, ok = parseRetryTimeAt("try again at 6:20 AM.", ref)
+	if !ok {
+		t.Fatal("没解析出 6:20 AM")
+	}
+	if want := time.Date(2026, 12, 27, 6, 21, 0, 0, time.Local); !when.Equal(want) {
+		t.Errorf("parseRetryTimeAt(6:20 AM, 06:20:06) = %v, want %v", when, want)
+	}
+
+	// 提示时间已经过去，下一次是明天同一时间后延一分钟
+	ref = time.Date(2026, 12, 27, 18, 50, 0, 0, time.Local)
+	when, ok = parseRetryTimeAt("try again at 6:42 PM.", ref)
+	if !ok {
+		t.Fatal("没解析出 6:42 PM")
+	}
+	if want := time.Date(2026, 12, 28, 18, 43, 0, 0, time.Local); !when.Equal(want) {
+		t.Errorf("parseRetryTimeAt(6:42 PM, 18:50) = %v, want %v", when, want)
+	}
+
+	// 跨午夜：23:59:30 报错提示 12:00 AM，应排到次日 00:01
+	ref = time.Date(2026, 12, 27, 23, 59, 30, 0, time.Local)
+	when, ok = parseRetryTimeAt("try again at 12:00 AM.", ref)
+	if !ok {
+		t.Fatal("没解析出 12:00 AM")
+	}
+	if want := time.Date(2026, 12, 28, 0, 1, 0, 0, time.Local); !when.Equal(want) {
+		t.Errorf("parseRetryTimeAt(12:00 AM, 23:59:30) = %v, want %v", when, want)
+	}
+
+	// 跨午夜：23:59:30 提示 11:59 PM，加一分钟应到次日 00:00
+	when, ok = parseRetryTimeAt("try again at 11:59 PM.", ref)
+	if !ok {
+		t.Fatal("没解析出 11:59 PM")
+	}
+	if want := time.Date(2026, 12, 28, 0, 0, 0, 0, time.Local); !when.Equal(want) {
+		t.Errorf("parseRetryTimeAt(11:59 PM, 23:59:30) = %v, want %v", when, want)
+	}
+
+	// 00:01:10 重试仍提示 12:00 AM：下一分钟再试（00:02），不要跳到明天
+	ref = time.Date(2026, 12, 28, 0, 1, 10, 0, time.Local)
+	when, ok = parseRetryTimeAt("try again at 12:00 AM.", ref)
+	if !ok {
+		t.Fatal("没解析出 12:00 AM")
+	}
+	if want := time.Date(2026, 12, 28, 0, 2, 0, 0, time.Local); !when.Equal(want) {
+		t.Errorf("parseRetryTimeAt(12:00 AM, 00:01:10) = %v, want %v", when, want)
+	}
+
+	// 跨年：Dec 31st 23:59 PM 加一分钟到次年 1 月 1 日 00:00
+	when, ok = parseRetryTimeAt("try again at Dec 31st, 2026 11:59 PM.", ref)
+	if !ok {
+		t.Fatal("没解析出 Dec 31st 11:59 PM")
+	}
+	if want := time.Date(2027, 1, 1, 0, 0, 0, 0, time.Local); !when.Equal(want) {
+		t.Errorf("parseRetryTimeAt(Dec 31st 11:59 PM) = %v, want %v", when, want)
 	}
 	if _, ok := parseRetryTime("no hint here"); ok {
 		t.Errorf("没有提示不该解析出时间")
@@ -221,11 +282,43 @@ func TestRunOnceSchedulesRetry(t *testing.T) {
 
 	st := loadState()
 	ts := st.Threads[id]
-	if ts == nil || ts.RetryAt != "2099-12-27T01:20" {
-		t.Fatalf("应该排定 2099-12-27T01:20 重试，得到 %+v", ts)
+	if ts == nil || ts.RetryAt != "2099-12-27T01:21" {
+		t.Fatalf("应该排定 2099-12-27T01:21 重试，得到 %+v", ts)
 	}
 	if ts.Attempts != 0 {
 		t.Errorf("提示时间没到不该真的 resume，attempts=%d", ts.Attempts)
+	}
+}
+
+func TestThreadStateForDayKeepsCooldownAndRetry(t *testing.T) {
+	last := float64(time.Now().Add(-time.Minute).Unix())
+	entry := &threadState{
+		Date:        "2026-12-27",
+		Attempts:    5,
+		LastAttempt: last,
+		RetryAt:     "2026-12-28T00:01",
+	}
+	got := threadStateForDay(entry, "2026-12-28")
+	if got != entry {
+		t.Fatal("应原地复用 state 条目")
+	}
+	if got.Date != "2026-12-28" || got.Attempts != 0 {
+		t.Errorf("跨天后 date=%q attempts=%d, want 2026-12-28/0", got.Date, got.Attempts)
+	}
+	if got.LastAttempt != last {
+		t.Errorf("跨天不应丢失 last_attempt（冷却用），得到 %v want %v", got.LastAttempt, last)
+	}
+	if got.RetryAt != "2026-12-28T00:01" {
+		t.Errorf("跨天不应丢失排定的 retry_at，得到 %q", got.RetryAt)
+	}
+
+	fresh := threadStateForDay(nil, "2026-12-28")
+	if fresh.Date != "2026-12-28" || fresh.Attempts != 0 {
+		t.Errorf("新条目不对: %+v", fresh)
+	}
+	same := threadStateForDay(&threadState{Date: "2026-12-28", Attempts: 3}, "2026-12-28")
+	if same.Attempts != 3 {
+		t.Errorf("同一天不应清零 attempts，得到 %d", same.Attempts)
 	}
 }
 
